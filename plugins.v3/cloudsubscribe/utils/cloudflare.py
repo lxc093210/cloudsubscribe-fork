@@ -65,12 +65,15 @@ def platform_setting(name: str, default: Any = None) -> Any:
 IDLE_RELEASE_SECONDS = 120.0
 #: 空闲看门狗最长轮询间隔（秒）。
 _WATCHDOG_MAX_INTERVAL_SECONDS = 5.0
-#: 质询页正文特征。
+#: 质询页正文特征（命中即判定，不依赖状态码）。
 _CHALLENGE_MARKERS = (
     "cf-chl-", "challenges.cloudflare.com", "cf-browser-verification",
-    "cdn-cgi/challenge-platform", "enable javascript and cookies",
+    "enable javascript and cookies",
     "<title>just a moment", "verify you are human", "checking your browser",
 )
+#: Cloudflare JS Detections 会向所有页面注入该脚本，单独命中不足以判定质询；
+#: 仅在 403/503 拦截响应下作为质询证据。
+_CHALLENGE_WEAK_MARKERS = ("cdn-cgi/challenge-platform",)
 #: 403/503 + server: cloudflare 时的拦截页特征。
 _BLOCK_MARKERS = (
     "cloudflare", "attention required", "error 1020", "ray id:", "access denied",
@@ -176,6 +179,11 @@ def is_cloudflare_challenge(
                 return True
         except Exception:
             pass
+    if (
+            status_code in {403, 503}
+            and any(marker in lowered for marker in _CHALLENGE_WEAK_MARKERS)
+    ):
+        return True
     return (
             status_code in {403, 503}
             and headers.get("server") == "cloudflare"
@@ -612,15 +620,10 @@ class CloudflareSolverService:
     ) -> Optional[Dict[str, Any]]:
         """用 FlareSolverr/Byparr 穿透页面级质询，返回 cookies/user_agent/html。"""
         endpoint = self.endpoint
-        if not url or not endpoint:
+        if not url or not endpoint or self._flavor() != "flare":
             return None
 
         budget = max(15, min(int(timeout or 60), _SOLVER_MAX_TIMEOUT))
-        flavor = self._flavor()
-        if flavor == "turnstile":
-            return self._solve_challenge_page(url, budget)
-        if flavor != "flare":
-            return None
         payload: Dict[str, Any] = {
             "cmd": "request.get",
             "url": url,
@@ -662,48 +665,6 @@ class CloudflareSolverService:
         return {
             "cookies": cookies,
             "user_agent": str(solution.get("userAgent") or "").strip(),
-            "html": html,
-        }
-
-    def _solve_challenge_page(
-            self, url: str, timeout: int
-    ) -> Optional[Dict[str, Any]]:
-        """调用 Turnstile 网关扩展的整页 JS Challenge 求解接口。"""
-        headers: Dict[str, str] = {}
-        if key := self.key:
-            headers["X-API-Key"] = key
-        host = urlsplit(url).netloc or url
-        started = time.monotonic()
-        data = self._request(
-            "/solve-challenge",
-            {"url": url, "timeout": timeout},
-            headers=headers,
-            timeout=timeout + 20,
-        )
-        if not data or data.get("error"):
-            detail = str((data or {}).get("error") or "响应异常")
-            logger.debug(f"Cloudflare: 求解网关整页过盾失败 [{host}]：{detail[:160]}")
-            return None
-        cookies = [
-            item for item in (data.get("cookies") or [])
-            if isinstance(item, dict) and item.get("name")
-        ]
-        html = str(data.get("html") or data.get("response") or "")
-        if is_cloudflare_challenge(html):
-            logger.debug(f"Cloudflare: 求解网关整页过盾失败 [{host}]：返回内容仍带质盾")
-            return None
-        if not cookies and not html:
-            logger.debug(f"Cloudflare: 求解网关整页过盾失败 [{host}]：未返回可用凭证")
-            return None
-        logger.debug(
-            f"Cloudflare: 求解网关整页过盾成功 [{host}]"
-            f" 耗时 {time.monotonic() - started:.2f}s（cookies={len(cookies)}）"
-        )
-        return {
-            "cookies": cookies,
-            "user_agent": str(
-                data.get("user_agent") or data.get("userAgent") or ""
-            ).strip(),
             "html": html,
         }
 
