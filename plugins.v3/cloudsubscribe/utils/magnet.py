@@ -6,6 +6,7 @@ import io
 import re
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -198,6 +199,76 @@ def _fetch_torrent_metadata(
     return metadata
 
 
+_MAGNET_SIZE_RE = re.compile(r"^([\d.]+)\s*([KMGT]?B?)$", re.IGNORECASE)
+_MAGNET_SIZE_UNITS = {
+    "": 1,
+    "B": 1,
+    "K": 1024,
+    "KB": 1024,
+    "M": 1024 ** 2,
+    "MB": 1024 ** 2,
+    "G": 1024 ** 3,
+    "GB": 1024 ** 3,
+    "T": 1024 ** 4,
+    "TB": 1024 ** 4,
+}
+
+
+_MAGNET_XL_RE = re.compile(r"([?&])xl=([^&]*)", re.IGNORECASE)
+
+
+def _strip_unit_xl(uri: str) -> tuple[str, str]:
+    """拆掉磁力 URI 里 torf 认不了的 xl 参数，返回 (清理后的 URI, 原始 xl 文本)。
+
+    根因（0015 没盖住的路径）：torf 的 Magnet.xl setter 遇到 "17.11GB"
+    这类带单位的值就抛 MagnetError，parse_magnet_metadata 的
+    except (TorfError, ...) 把整个磁力判成无效、返回 {}，随后提交失败、
+    磁力被拉黑 1 天。0015 的 _parse_magnet_size 根本没机会跑，因为它
+    在 Magnet.from_string 成功之后才执行。
+    只要有一个 xl 不是纯数字（或出现多个 xl），就全部拆掉，大小改由
+    _parse_magnet_size 另算；xl 是纯数字单值时不动，原样留给 torf。
+    """
+    raw = str(uri or "")
+    values = [
+        urllib.parse.unquote_plus(match.group(2))
+        for match in _MAGNET_XL_RE.finditer(raw)
+    ]
+    if not values:
+        return raw, ""
+    if len(values) > 1 or not re.fullmatch(r"\d+", values[0].strip()):
+        xl_text = next((value for value in values if value.strip()), "")
+        # 删掉参数但保留开头的 ?，否则 ? 后第一个参数会丢分隔符。
+        return (
+            _MAGNET_XL_RE.sub(
+                lambda match: "?" if match.group(1) == "?" else "", raw
+            ),
+            xl_text,
+        )
+    return raw, ""
+
+
+def _parse_magnet_size(value: Any) -> int:
+    """把磁力 xl 参数换算成字节数；带单位的文字（如 "1.71GB"）也不崩。"""
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    raw = str(value).strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        pass
+    match = _MAGNET_SIZE_RE.match(raw)
+    if not match:
+        return 0
+    try:
+        return max(0, int(float(match.group(1)) * _MAGNET_SIZE_UNITS[match.group(2).upper()]))
+    except (ValueError, OverflowError):
+        return 0
+
+
 def parse_magnet_metadata(
         uri: str,
         provider_text: str = "",
@@ -207,7 +278,8 @@ def parse_magnet_metadata(
 ) -> Dict[str, Any]:
     """解析 URI 和提供者文本；可按需短时获取完整 torrent 元数据。"""
     try:
-        magnet = Magnet.from_string(str(uri or "").strip())
+        uri, uri_xl_text = _strip_unit_xl(str(uri or "").strip())
+        magnet = Magnet.from_string(uri)
     except (TorfError, TypeError, ValueError):
         return {}
 
@@ -221,6 +293,7 @@ def parse_magnet_metadata(
     torrent_files = []
     torrent_file_entries = []
     metadata_source = "uri" if magnet.dn else ""
+    fetched_size = 0
     if fetch_info:
         fetched = _fetch_torrent_metadata(
             info_hash,
@@ -233,7 +306,11 @@ def parse_magnet_metadata(
             if fetched["size"]:
                 # 已校验 InfoHash 的 torrent 元数据优先于 URI 中可能缺失
                 # 或不可信的 xl 参数。
-                magnet.xl = fetched["size"]
+                # fetched["size"] 正常是 int；先过 _parse_magnet_size 再赋值，
+                # 避免字符串/0 值触发 torf xl setter 的 MagnetError。
+                fetched_size = _parse_magnet_size(fetched["size"])
+                if fetched_size > 0:
+                    magnet.xl = fetched_size
             torrent_files = fetched["torrent_files"]
             torrent_file_entries = fetched.get("torrent_file_entries") or []
             metadata_source = fetched["metadata_source"]
@@ -247,10 +324,18 @@ def parse_magnet_metadata(
         default_season=default_season,
     )
 
+    size = _parse_magnet_size(magnet.xl)
+    if uri_xl_text:
+        # URI 里被拆掉的带单位 xl（如 17.11GB）是唯一的大小来源。
+        size = _parse_magnet_size(uri_xl_text) or size
+    if fetched_size > 0:
+        # 已校验的 torrent 元数据优先于 URI xl。
+        size = fetched_size
+
     return {
         "info_hash": info_hash,
         "display_name": display_name,
-        "size": int(magnet.xl or 0),
+        "size": size,
         "trackers": [str(value) for value in magnet.tr],
         "webseeds": [str(value) for value in magnet.ws],
         "keywords": list(magnet.kt or []),

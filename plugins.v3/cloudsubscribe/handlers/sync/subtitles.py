@@ -27,7 +27,7 @@ except ImportError:
     except ImportError:
         zhconv_convert = None
 
-from ...core import CloudDriveCapability, CloudFile, OwnerDelegator
+from ...core import CloudDriveCapability, CloudFile, CloudFileGoneError, OwnerDelegator
 from ...utils import MediaFileParser
 
 
@@ -608,9 +608,12 @@ class SubtitleService(OwnerDelegator):
                     if not target_file:
                         return False
                 if current_dir != final_dir and getattr(self, "_organize_after_transfer", True):
-                    target_file = self._cloud_mutations.move_file(
-                        target_file, final_dir, target_name
-                    )
+                    try:
+                        target_file = self._cloud_mutations.move_file(
+                            target_file, final_dir, target_name
+                        )
+                    except CloudFileGoneError:
+                        return False
                     if not target_file:
                         return False
                 subtitle["moved_at"] = time.time()

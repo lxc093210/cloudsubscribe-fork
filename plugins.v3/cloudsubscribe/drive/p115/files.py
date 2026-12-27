@@ -1,6 +1,7 @@
 """115 目录、文件查询和文件变更能力。"""
 
 import hashlib
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from app.log import logger
 
 from ..common import create_directory_cache, normalize_path, safe_int
 from ...core import OwnerDelegator
-from ...core.cloud import CloudFile, DirectoryListing, DirectoryLookup, native_dict
+from ...core.cloud import CloudFile, CloudFileGoneError, DirectoryListing, DirectoryLookup, native_dict
 from ...core.transfer import HttpFileDownloadService
 
 try:
@@ -211,22 +212,82 @@ class P115FileService(OwnerDelegator):
     DIRECTORY_PAGE_SIZE = 1000
     MUTATION_BATCH_SIZE = 1000
 
+    # 115 列目录风控（405/429）熔断：触发后全局暂停列目录，冷却结束再
+    # 继续，避免整轮任务在风控窗口内反复敲门、把限制一续再续。类级
+    # 状态，同一进程内的所有列目录调用共享。
+    _LIST_COOLDOWN_SECONDS = 600
+    _LIST_COOLDOWN_MAX_WAITS = 2
+    _list_breaker_lock = threading.Lock()
+    _list_cooldown_until = 0.0
+
+    @staticmethod
+    def _is_list_throttle_error(error: BaseException) -> bool:
+        code = getattr(error, "code", None) or getattr(error, "status", None)
+        if code in (405, 429):
+            return True
+        text = str(error or "")
+        return (
+            "HTTP Error 405" in text
+            or "HTTP Error 429" in text
+            or "Method Not Allowed" in text
+        )
+
+    @staticmethod
+    def _is_file_gone_error(error: BaseException) -> bool:
+        """115 errno 20018 = 文件不存在或已删除（响应 dict 嵌在异常文本里）。"""
+        for attr in ("errno", "error_code", "code"):
+            if getattr(error, attr, None) in (20018, "20018"):
+                return True
+        text = str(error or "")
+        return "'errno': 20018" in text or '"errno": 20018' in text
+
+    def _wait_list_cooldown(self) -> None:
+        while True:
+            with self._list_breaker_lock:
+                remaining = self._list_cooldown_until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 30.0))
+
+    def _engage_list_cooldown(self, error: BaseException) -> None:
+        with self._list_breaker_lock:
+            self._list_cooldown_until = (
+                time.monotonic() + self._LIST_COOLDOWN_SECONDS
+            )
+        logger.warning(
+            f"115列目录触发风控（{error}），全局暂停列目录 "
+            f"{self._LIST_COOLDOWN_SECONDS // 60} 分钟，冷却后再继续"
+        )
+
     def _iter_directory(self, cid: Any, ensure_file: Optional[bool] = None):
         """按页读取一个115目录，并让工具层处理字段标准化和响应校验。"""
-        return self.rate_limiter.call(
-            iterdir,
-            self.client,
-            cid=cid,
-            page_size=self.DIRECTORY_PAGE_SIZE,
-            show_dir=1,
-            fc_mix=0,
-            ensure_file=ensure_file,
-            app="web",
-            cooldown=self.rate_limiter.min_interval,
-            max_workers=0,
-            max_retries=0,
-            **self._ios_request_kwargs(app=False),
-        )
+        waits = 0
+        while True:
+            self._wait_list_cooldown()
+            try:
+                return list(self.rate_limiter.call(
+                    iterdir,
+                    self.client,
+                    cid=cid,
+                    page_size=self.DIRECTORY_PAGE_SIZE,
+                    show_dir=1,
+                    fc_mix=0,
+                    ensure_file=ensure_file,
+                    app="web",
+                    cooldown=self.rate_limiter.min_interval,
+                    max_workers=0,
+                    max_retries=0,
+                    **self._ios_request_kwargs(app=False),
+                ))
+            except Exception as error:
+                if (
+                    self._is_list_throttle_error(error)
+                    and waits < self._LIST_COOLDOWN_MAX_WAITS
+                ):
+                    waits += 1
+                    self._engage_list_cooldown(error)
+                    continue
+                raise
 
     def _list_child_directories(self, cid: Any) -> List[dict]:
         """只读取目录项；115 目录与文件可能混合排序，不能依赖“目录置顶”提前停止。"""
@@ -854,6 +915,13 @@ class P115FileService(OwnerDelegator):
                 self._move_items([file_id], target_pid)
             moved["_parent_cid"] = str(target_pid)
         except Exception as error:
+            if self._is_file_gone_error(error):
+                # 文件已被整理走/删除（如用户手动入库）：重试永不恢复，
+                # 抛专用异常让后处理跳过，避免反复移动+列目录撞 115 风控。
+                logger.warning(
+                    f"移动离线文件跳过（源文件已不存在）：{source_name}，{error}"
+                )
+                raise CloudFileGoneError(str(error)) from error
             logger.error(f"移动离线文件失败：{source_name} -> {save_path}/{target_name}，{error}")
             return None
 

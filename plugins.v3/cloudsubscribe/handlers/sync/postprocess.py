@@ -15,7 +15,7 @@ from app.log import logger
 from app.schemas.types import MediaType
 
 from .utils import extract_ed2k_filename, normalize_season
-from ...core import CloudDriveCapability, CloudFile, OwnerDelegator
+from ...core import CloudDriveCapability, CloudFile, CloudFileGoneError, OwnerDelegator
 from ...search.subs_filter import anime_file_candidates
 from ...utils import MediaFileParser
 
@@ -639,10 +639,21 @@ class PostprocessService(OwnerDelegator):
                 if not target_file:
                     self._schedule_finalize_retry(item, now)
                     return None
-            moved_file = (
-                target_file if staging_dir == final_dir
-                else self._cloud_mutations.move_file(target_file, final_dir, file_name)
-            )
+            try:
+                moved_file = (
+                    target_file if staging_dir == final_dir
+                    else self._cloud_mutations.move_file(target_file, final_dir, file_name)
+                )
+            except CloudFileGoneError:
+                # 新文件已不存在：恢复旧文件避让名后上抛，由调用方跳过结算
+                if item.get("upgrade_old_backed_up") and old_file:
+                    if self._cloud_mutations.rename_file(old_dir, old_file, old_name):
+                        item.pop("upgrade_old_backed_up", None)
+                    else:
+                        logger.error(
+                            f"洗版源文件已不存在且旧文件恢复失败：{old_dir}/{backup_name}"
+                        )
+                raise
             if not moved_file:
                 if item.get("upgrade_old_backed_up") and old_file:
                     if self._cloud_mutations.rename_file(old_dir, old_file, old_name):
@@ -1638,6 +1649,10 @@ class PostprocessService(OwnerDelegator):
             ctx.finalized_details.extend(finalized)
             ctx.notification_contexts.append((item, pending_key))
             ctx.completed += len(finalized)
+        elif item.get("_finalize_source_gone"):
+            logger.debug(
+                f"Magnet 源文件已不存在，跳过结算（不拉黑）：{item.get('file_name')}"
+            )
         else:
             self._add_offline_blacklist(
                 item.get("share_url") or pending_key,
@@ -1846,15 +1861,24 @@ class PostprocessService(OwnerDelegator):
             self._update_postprocess_progress(
                 item, pending_key, "organize", "替换旧版本文件"
             )
-            replaced_file = self._replace_upgrade_file(
-                item=item,
-                pending_key=pending_key,
-                target_file=target_file,
-                staging_dir=staging_dir,
-                file_name=file_name,
-                now=ctx.now,
-                directory_snapshot=self._snapshot_getter(ctx),
-            )
+            try:
+                replaced_file = self._replace_upgrade_file(
+                    item=item,
+                    pending_key=pending_key,
+                    target_file=target_file,
+                    staging_dir=staging_dir,
+                    file_name=file_name,
+                    now=ctx.now,
+                    directory_snapshot=self._snapshot_getter(ctx),
+                )
+            except CloudFileGoneError:
+                logger.warning(
+                    f"洗版源文件已不存在，跳过不再重试：{file_name}"
+                )
+                self._abort_single_item(
+                    item, pending_key, "源文件已不存在（已被整理走或删除）", ctx
+                )
+                return
             if not replaced_file:
                 return
             target_file = replaced_file
@@ -1939,9 +1963,18 @@ class PostprocessService(OwnerDelegator):
                             logger.debug(f"清理暂存区多余副本失败：{clean_err}")
                     moved_file = existing_in_final
                 else:
-                    moved_file = self._cloud_mutations.move_file(
-                        target_file, item["cloud_dir"], file_name
-                    )
+                    try:
+                        moved_file = self._cloud_mutations.move_file(
+                            target_file, item["cloud_dir"], file_name
+                        )
+                    except CloudFileGoneError:
+                        logger.warning(
+                            f"后处理源文件已不存在，跳过不再重试：{file_name}"
+                        )
+                        self._abort_single_item(
+                            item, pending_key, "源文件已不存在（已被整理走或删除）", ctx
+                        )
+                        return
             else:
                 moved_file = target_file
             if not moved_file:
@@ -1963,6 +1996,8 @@ class PostprocessService(OwnerDelegator):
             target_file = moved_file
             item["moved_at"] = ctx.now
 
+        if ctx.organize_enabled:
+            item["cloud_file_path"] = f"{item['cloud_dir'].rstrip('/')}/{file_name}"
         context_key = self._media_context_key(item)
         cached_context = (
             ctx.media_context_cache.get(context_key) if context_key else None
@@ -2427,7 +2462,7 @@ class PostprocessService(OwnerDelegator):
             resource = item.get("resource") or {}
             if resource.get("source") in {"mikan", "animegarden"}:
                 candidates = anime_file_candidates(
-                    video_files,
+                    self._transfer_filter.select(video_files),
                     resource.get("title") or "",
                     normalize_season(season),
                     target_episodes,
@@ -2466,6 +2501,7 @@ class PostprocessService(OwnerDelegator):
         history_records = []
         details = []
         success_episodes = []
+        gone_episodes = 0
         resource = item.get("resource") or {}
         share_url = str(item.get("share_url") or "")
         upgrade_baseline = item.get("upgrade_baseline") or {}
@@ -2498,7 +2534,6 @@ class PostprocessService(OwnerDelegator):
             if source_suffix and not target_name.endswith(source_suffix):
                 target_name = f"{Path(target_name).stem}{source_suffix}"
             mode = str(item.get("upgrade_mode") or self._upgrade_mode)
-            organize_enabled = ctx.organize_enabled
             if is_upgrade and mode == "coexist":
                 target_name = self._coexist_target_name(
                     target_name, source_name, source_size, source_file.get("sha1") or ""
@@ -2537,19 +2572,34 @@ class PostprocessService(OwnerDelegator):
                     item["_located_source_dir"] = located_sources
                 if source_dir not in located_sources:
                     located_sources.append(source_dir)
-                moved = self._replace_upgrade_file(
-                    replace_item,
-                    f"{pending_key}:{baseline_key}",
-                    source_file,
-                    source_dir,
-                    target_name,
-                    time.time(),
-                    directory_snapshot,
-                )
+                try:
+                    moved = self._replace_upgrade_file(
+                        replace_item,
+                        f"{pending_key}:{baseline_key}",
+                        source_file,
+                        source_dir,
+                        target_name,
+                        time.time(),
+                        directory_snapshot,
+                    )
+                except CloudFileGoneError:
+                    gone_episodes += 1
+                    logger.warning(
+                        f"Magnet 洗版跳过已不存在的源文件：{source_name}"
+                    )
+                    continue
             else:
-                moved = self._cloud_mutations.move_file(
-                    source_file, cloud_dir, target_name
-                )
+                try:
+                    moved = self._cloud_mutations.move_file(
+                        source_file, cloud_dir, target_name
+                    )
+                except CloudFileGoneError:
+                    # 源文件已被整理走/删除：跳过该集，不计失败、不重试
+                    gone_episodes += 1
+                    logger.warning(
+                        f"Magnet 后处理跳过已不存在的源文件：{source_name}"
+                    )
+                    continue
             if not moved:
                 continue
             if not self._finalize_magnet_single_output(
@@ -2597,11 +2647,20 @@ class PostprocessService(OwnerDelegator):
                 "year": mediainfo.year,
                 "image": mediainfo.get_poster_image(),
                 "file_name": target_name,
+                "cloud_file_path": f"{cloud_dir.rstrip('/')}/{target_name}",
             }
             if episode:
                 detail.update({"season": int(season or 1), "episodes": [int(episode)]})
             details.append(detail)
 
+        if gone_episodes and not history_records and gone_episodes >= len(matched):
+            # 匹配到的源文件全部已被整理走：整包视为已结算，不重试、不拉黑
+            item["_finalize_source_gone"] = True
+            logger.warning(
+                f"Magnet 后处理源文件全部已不存在，整包跳过不再重试："
+                f"{item.get('file_name')}"
+            )
+            return []
         details = self._persist_magnet_finalized_outputs(
             item=item,
             pending_key=pending_key,
@@ -2815,6 +2874,7 @@ class PostprocessService(OwnerDelegator):
                 "year": mediainfo.year,
                 "image": mediainfo.get_poster_image(),
                 "file_name": final_name,
+                "cloud_file_path": f"{cloud_dir.rstrip('/')}/{final_name}",
             }
             if ep:
                 detail.update({"season": int(season or 1), "episodes": [int(ep)]})

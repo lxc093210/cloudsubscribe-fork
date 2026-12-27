@@ -23,7 +23,12 @@ from ...search.types import (
     resource_type_name,
 )
 from ...utils import MediaFileParser, parse_magnet_metadata
-from ...utils.share_expiry import is_share_expired
+from ...utils.share_expiry import (
+    classify_share_error,
+    is_share_expired,
+    mark_share_expired,
+    mark_share_unusable,
+)
 
 
 class ResourceTransferService(OwnerDelegator):
@@ -353,7 +358,7 @@ class ResourceTransferService(OwnerDelegator):
             if season is None and not entry_season and not episode:
                 entries.append({
                     "file_name": file_name,
-                    "file_size": max(0, int(source.get("size") or 0)),
+                    "file_size": self._resource_size_bytes(source.get("size") or 0),
                     "season": 0,
                     "episode": 0,
                 })
@@ -368,7 +373,7 @@ class ResourceTransferService(OwnerDelegator):
             seen.add(identity)
             entries.append({
                 "file_name": file_name,
-                "file_size": max(0, int(source.get("size") or 0)),
+                "file_size": self._resource_size_bytes(source.get("size") or 0),
                 "season": entry_season,
                 "episode": episode,
             })
@@ -387,7 +392,7 @@ class ResourceTransferService(OwnerDelegator):
                     "file_name": file_name,
                     "file_size": (
                             self._offline_link_size(str(resource.get("url") or ""))
-                            or max(0, int(resource.get("size") or 0))
+                            or self._resource_size_bytes(resource.get("size") or 0)
                     ),
                     "season": int(season or 0),
                     "episode": ep,
@@ -718,7 +723,11 @@ class ResourceTransferService(OwnerDelegator):
             log_prefix: str = "",
             strict: bool = False,
     ) -> bool:
-        """使用对应 Provider 的统一能力校验资源链接。"""
+        """使用对应 Provider 的统一能力校验资源链接。
+
+        所有搜索源的候选在此汇合校验：明确失效登记黑名单跳过；
+        检测本身失败（网络/限流/结论不明）放行走原流程，不堵转存。
+        """
         prefix = f"{log_prefix} " if log_prefix else ""
         if is_share_expired(share_url):
             message = (
@@ -727,24 +736,58 @@ class ResourceTransferService(OwnerDelegator):
             )
             (logger.warning if strict else logger.debug)(message)
             return False
+        if not getattr(self, "_share_link_check_enabled", True):
+            return True
         provider = self._resource_provider_for_url(share_url)
         share_service = (
             provider.require(CloudDriveCapability.SHARE_TRANSFER)
             if provider else self._share_transfer
         )
         if not share_service:
-            return False
-        status = self._timed_sync_call(
-            "share_validation", share_service.check_share_status, share_url
-        )
-        if status.is_valid:
+            logger.debug(f"{prefix}无可用分享校验服务，放行：{resource_label}")
             return True
-        prefix = f"{log_prefix} " if log_prefix else ""
+        try:
+            status = self._timed_sync_call(
+                "share_validation", share_service.check_share_status, share_url
+            )
+        except Exception as error:
+            logger.warning(
+                f"{prefix}{resource_label}检测异常，放行走原流程：{error}"
+            )
+            return True
+        if status is None or status.is_valid:
+            return True
+        if getattr(status, "check_failed", False):
+            logger.debug(
+                f"{prefix}{resource_label}检测未得出结论，放行走原流程："
+                f"{status.status_text}"
+            )
+            return True
+        # 明确失效：登记黑名单，后续轮次零请求跳过（含解锁前拦截）
+        verdict = classify_share_error(
+            getattr(status, "error_code", None),
+            getattr(status, "error_message", "") or status.status_text,
+        )
+        if verdict == "dead" or any(
+                getattr(status, flag, False)
+                for flag in ("is_expired", "is_cancelled", "is_deleted")
+        ):
+            mark_share_expired(
+                share_url,
+                getattr(status, "error_message", "") or status.status_text,
+                getattr(status, "error_code", None),
+            )
+        elif verdict in ("access_code", "invalid"):
+            mark_share_unusable(
+                share_url,
+                getattr(status, "error_message", "") or status.status_text,
+                getattr(status, "error_code", None),
+            )
         message = (
-            f"{prefix}{resource_label}无效："
+            f"{prefix}{resource_label}无效，已跳过："
             f"{self._resource_log_reference(share_url)}，原因：{status.status_text}"
         )
-        (logger.warning if strict else logger.debug)(message)
+        (logger.warning if strict else logger.info)(message)
         return False
 
     @staticmethod

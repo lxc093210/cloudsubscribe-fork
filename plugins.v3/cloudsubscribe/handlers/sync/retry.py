@@ -293,7 +293,9 @@ class HistoryRetryService(OwnerDelegator):
                     if cross_source else self._share_transfer
                 )
                 status = share_transfer.check_share_status(canonical_url)
-                if not status.is_valid:
+                if not status.is_valid and not getattr(
+                        status, "check_failed", False
+                ):
                     provider_name = cross_source.name if cross_source else "网盘"
                     raise ValueError(f"{provider_name}分享链接无效：{status.status_text}")
                 share_files = share_transfer.list_share_files(canonical_url)

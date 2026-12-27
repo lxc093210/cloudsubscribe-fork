@@ -32,6 +32,10 @@ class CloudDriveCapabilityError(RuntimeError):
     """当前网盘不支持调用方要求的能力。"""
 
 
+class CloudFileGoneError(RuntimeError):
+    """源文件已不存在（已被整理走/删除），重试不会恢复，调用方应跳过该文件。"""
+
+
 @dataclass(frozen=True)
 class CloudDrivePolicy:
     """提供方级执行边界，调用层据此决定并发、分页和批量方式。"""
@@ -169,6 +173,9 @@ class ShareLinkStatus:
     is_expired: bool = False
     is_cancelled: bool = False
     is_deleted: bool = False
+    # 检测本身失败（网络/限流/登录态不可用），结论未知：调用方应放行
+    # 走原流程，不得当作链接失效跳过候选。
+    check_failed: bool = False
     error_code: int = 0
     error_message: str = ""
     file_count: int = 0

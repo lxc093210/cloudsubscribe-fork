@@ -196,6 +196,12 @@ class SyncHandler:
             else getattr(plugin, "chain", None) if plugin else None
         )
 
+        from ...utils.file_parser import TransferFileFilter
+
+        self._transfer_filter = TransferFileFilter(
+            _get_val("transfer_movie_min_mb", 500), _get_val("transfer_episode_min_mb", 0),
+            _get_val("transfer_max_mb", 0), _get_val("transfer_exclude_words", ""),
+        )
         self._organize_after_transfer = bool(_get_val("organize_after_transfer", True))
         self._organize_subtitles = bool(_get_val("organize_subtitles", True))
         self._subtitle_traditional_to_simplified = bool(
@@ -285,6 +291,9 @@ class SyncHandler:
             maxsize=10000,
         )
         self._skip_other_season_dirs = bool(_get_val("skip_other_season_dirs", True))
+        self._share_link_check_enabled = bool(
+            _get_val("share_link_check_enabled", True)
+        )
         self._notify = bool(_get_val("notify", False))
         self._notification_type = _get_val("notification_type", NotificationType.Plugin)
 
@@ -1883,6 +1892,17 @@ class SyncHandler:
             if source_suffix and not target_name.endswith(source_suffix):
                 target_name = f"{Path(target_name).stem}{source_suffix}"
 
+        # 历史占位只是 bookkeeping：它挂了也不能把已经提交成功的 115 任务
+        # 判成失败（0017 之前这里的 int("17.11GB") 就是这么把已提交的磁力
+        # 拉黑的）。算不出来就当无占位文件，走 30 分钟兜底宽限。
+        try:
+            history_entries = self._magnet_history_entries(
+                resource, season, target_episodes
+            )
+        except Exception as history_err:
+            logger.warning(f"离线任务历史占位生成失败，跳过历史校验：{history_err}")
+            history_entries = []
+
         with self._offline_pending_lock:
             pending = self._get_data(self._OFFLINE_PENDING_KEY) or {}
             pending[pending_key] = {
@@ -1902,9 +1922,7 @@ class SyncHandler:
                 "skip_history": bool(resource.get("skip_history")),
                 "history_ready": bool(
                     resource.get("skip_history")
-                    or not self._magnet_history_entries(
-                        resource, season, target_episodes
-                    )
+                    or not history_entries
                     or (pending.get(pending_key) or {}).get("history_ready")
                 ),
                 "mediainfo": self._serialize_mediainfo(mediainfo),
@@ -1963,16 +1981,24 @@ class SyncHandler:
                     item["staging_dir"],
                     target_name=item.get("file_name"),
                 )
-                if res:
-                    if isinstance(res, str) and res.lower() != "true":
-                        item["task_id"] = res
-                    self._complete_offline_submission(item)
-                    successful_keys.add(str(item["pending_key"]))
-                else:
-                    self._rollback_offline_submission(item)
             except Exception as error:
                 logger.error(f"提交网盘离线下载接口异常：{error}")
                 self._rollback_offline_submission(item)
+                continue
+            if not res:
+                self._rollback_offline_submission(item)
+                continue
+            # 115 已接单：后处理（落 pending 记录）再挂也不能把这单判失败、
+            # 更不能拉黑——磁力已经在 115 里跑了，拉黑只会让它明天重提一次。
+            try:
+                if isinstance(res, str) and res.lower() != "true":
+                    item["task_id"] = res
+                self._complete_offline_submission(item)
+            except Exception as error:
+                logger.error(
+                    f"离线任务已提交但后处理失败，不回滚、不拉黑：{error}"
+                )
+            successful_keys.add(str(item["pending_key"]))
 
         return successful_keys
 

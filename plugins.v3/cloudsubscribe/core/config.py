@@ -120,6 +120,10 @@ class UIConfig:
             ],
             "cloud_drive": "115",
             "organize_after_transfer": True,
+            "transfer_movie_min_mb": 500,
+            "transfer_episode_min_mb": 0,
+            "transfer_max_mb": 0,
+            "transfer_exclude_words": "",
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
             "video_extensions": [".mkv", ".mp4", ".avi", ".iso"],
@@ -185,6 +189,7 @@ class UIConfig:
             "batch_interval": 3,
             "transfer_risk_cooldown": 1800,
             "skip_other_season_dirs": True,
+            "share_link_check_enabled": True,
             "enable_cloud_upgrade": False,
             "enable_pt_upgrade": False,
             "upgrade_mode": "largest",
@@ -250,7 +255,7 @@ class UIConfig:
         if not key or key in defaults:
             return
         ftype = getattr(field, "type", "text")
-        if ftype in ("account", "test-source", "hdhive-oauth"):
+        if ftype in ("account", "test-source", "hdhive-oauth", "hdhaven-oauth"):
             return
 
         if getattr(field, "default", None) is not None:

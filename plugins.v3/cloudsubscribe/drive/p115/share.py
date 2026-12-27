@@ -1,10 +1,12 @@
 """115 分享链接校验与文件遍历。"""
 
 import copy
+import re
 import time
-from dataclasses import asdict
+from dataclasses import asdict, fields as dataclass_fields
 from itertools import islice
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from app.log import logger
 
@@ -12,9 +14,12 @@ from ..common import DRIVE_RETRY_EXCEPTIONS, should_skip_season_dir
 from ...core.cloud import ShareLinkStatus
 from ...core.delegation import OwnerDelegator
 from ...utils.share_expiry import (
+    classify_share_error,
     is_expired_share_error,
     is_share_expired,
+    is_share_unusable,
     mark_share_expired,
+    mark_share_unusable,
 )
 
 try:
@@ -36,34 +41,163 @@ class ShareService(OwnerDelegator):
         :param url: 115 分享链接
         :return: {"share_code": ..., "receive_code": ...}
         """
-        if not P115_AVAILABLE:
-            return {}
-
         with self._share_cache_lock:
             cached = self._share_info_cache.get(url)
             if cached:
                 return dict(cached)
 
-        try:
-            payload = share_extract_payload(url)
-            result = {
-                "share_code": payload.get("share_code", ""),
-                "receive_code": payload.get("receive_code", "")
-            }
+        result: Dict[str, str] = {}
+        if P115_AVAILABLE:
+            try:
+                payload = share_extract_payload(url)
+                result = {
+                    "share_code": payload.get("share_code", ""),
+                    "receive_code": payload.get("receive_code", "")
+                }
+            except Exception as e:
+                logger.debug(f"p115client 解析分享链接失败，改用正则解析: {e}")
+        if not result.get("share_code"):
+            result = self._extract_share_info_fallback(url)
+        if result.get("share_code"):
             self._share_info_cache[url] = result
-            return result
-        except Exception as e:
-            logger.error(f"解析分享链接失败: {e}")
+        return result
+
+    @staticmethod
+    def _extract_share_info_fallback(url: str) -> Dict[str, str]:
+        """正则解析 115 分享链接（/s/<share_code>?password=<receive_code>）。"""
+        text = str(url or "").strip()
+        match = re.search(r"/s/([A-Za-z0-9]+)", text)
+        if not match:
             return {}
+        receive_code = ""
+        try:
+            query = parse_qs(urlsplit(text).query)
+        except ValueError:
+            query = {}
+        for name in ("password", "receive_code", "pwd", "code"):
+            values = query.get(name) or []
+            if values and str(values[0]).strip():
+                receive_code = str(values[0]).strip()
+                break
+        return {"share_code": match.group(1), "receive_code": receive_code}
+
+    # 免登录分享状态接口：网页端分享页实际调用的公开 snap 接口，不带
+    # Cookie 即可判定有效/已取消/访问码错误（2026-12-14 实测，含真实
+    # 死链 4100010），检测不触碰账号。注意不要用 share/info 接口，
+    # 对跨域分享常误报「分享已取消」。
+    # 115 后端限流约每秒 2 次、超限 405 封约 1 小时：检测经共享限流
+    # 门控（间隔 ≥1.5 秒）串行发出，遇 405/429 熔断 30 分钟只放行不检测。
+    _SHARE_SNAP_URL = "https://115cdn.com/webapi/share/snap"
+    _snap_cooldown_until = 0.0
+
+    def _share_snap_unauthenticated(
+            self, share_code: str, receive_code: str
+    ) -> Dict[str, Any]:
+        """免登录调用 share_snap（limit=1），经共享限流门控串行发出。"""
+        import requests
+
+        response = self.rate_limiter.call(
+            requests.get,
+            self._SHARE_SNAP_URL,
+            params={
+                "share_code": share_code,
+                "receive_code": receive_code or "",
+                "cid": 0,
+                "limit": 1,
+                "offset": 0,
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15,
+            max_retries=0,
+        )
+        if response.status_code in (405, 429):
+            type(self)._snap_cooldown_until = time.time() + 1800
+            raise RuntimeError(
+                f"share_snap 被限流（HTTP {response.status_code}），"
+                "检测熔断 30 分钟"
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("share_snap 返回非 JSON 对象")
+        return payload
+
+    def _share_snap_authenticated(
+            self, share_code: str, receive_code: str
+    ) -> Dict[str, Any]:
+        """登录态 share_snap，仅作免登录检测失败/结论不明时的复核。"""
+        payload = {
+            "share_code": share_code,
+            "receive_code": receive_code or "",
+            "cid": 0,
+            "limit": 1,
+            "offset": 0,
+        }
+        resp = self._rate_limited_call(
+            self.client.share_snap,
+            payload,
+            **self._ios_request_kwargs(app=False),
+        )
+        if not isinstance(resp, dict):
+            raise ValueError("share_snap 返回非 JSON 对象")
+        return resp
+
+    @staticmethod
+    def _status_from_snap(resp: Dict[str, Any]) -> ShareLinkStatus:
+        """把 share_snap 响应转换为统一状态并做失效分类。"""
+        status = ShareLinkStatus()
+        state = resp.get("state")
+        if state is True or state == 1:
+            status.is_valid = True
+            status.error_code = 0
+            data = resp.get("data") or {}
+            share_info = data.get("shareinfo") or {}
+            file_list = data.get("list") or []
+            try:
+                status.file_count = int(data.get("count", len(file_list)))
+            except (TypeError, ValueError):
+                status.file_count = len(file_list)
+            status.share_info = {
+                "share_title": share_info.get("share_title", ""),
+                "share_state": share_info.get("share_state", ""),
+                "file_count": status.file_count,
+                "create_time": share_info.get("create_time", ""),
+                "expire_time": share_info.get("expire_time", ""),
+                "user_name": share_info.get("user_name", ""),
+            }
+            return status
+        status.is_valid = False
+        try:
+            status.error_code = int(resp.get("errno", resp.get("errcode", -1)) or -1)
+        except (TypeError, ValueError):
+            status.error_code = -1
+        status.error_message = str(
+            resp.get("error") or resp.get("message") or "未知错误"
+        )
+        error_msg = status.error_message
+        if "过期" in error_msg or "expired" in error_msg.lower():
+            status.is_expired = True
+        if "取消" in error_msg or "cancel" in error_msg.lower():
+            status.is_cancelled = True
+        if (
+                "删除" in error_msg or "不存在" in error_msg
+                or "delete" in error_msg.lower()
+        ):
+            status.is_deleted = True
+        return status
 
     def check_share_status(self, share_url: str) -> ShareLinkStatus:
         """
-        检查分享链接的状态（是否有效、过期、失效等）
+        检查分享链接的状态（是否有效、过期、失效等）。
+
+        检测顺序：本地失效/不可用登记（零请求）→ 状态缓存 →
+        免登录 share_snap → 结论不明或传输失败时登录态复核。
+        明确失效登记 24 小时黑名单；访问码/格式问题按链接+密码登记；
+        检测本身失败返回 check_failed=True，调用方放行走原流程。
 
         :param share_url: 115 分享链接
         :return: ShareLinkStatus 对象，包含详细的状态信息
         """
-        # 默认返回无效状态
         status = ShareLinkStatus()
 
         if self.is_offline_url(share_url):
@@ -76,10 +210,12 @@ class ShareService(OwnerDelegator):
                 status.error_message = "无效的 ED2K 或 Magnet 链接"
                 return status
             if not self.client:
-                status.error_message = "客户端未初始化"
+                status.check_failed = True
+                status.error_message = "客户端未初始化，跳过离线链接检测"
                 return status
             if not self._login_checked and not self.check_login():
-                status.error_message = "115 登录状态无效"
+                status.check_failed = True
+                status.error_message = "115 登录状态无效，跳过离线链接检测"
                 return status
             if not self.is_vip:
                 status.error_message = "当前 115 账号不是会员，无法使用离线下载"
@@ -94,99 +230,107 @@ class ShareService(OwnerDelegator):
             }
             return status
 
-        # 先检查转存阶段确认过的失效记录：share_snap 仍可能返回有效
+        # 本地登记优先：已确认失效/不可用的链接零请求跳过
+        if is_share_unusable(share_url):
+            status.error_code = 4100008
+            status.error_message = "分享链接不可用（访问码/格式问题，24小时内跳过）"
+            return status
         if is_share_expired(share_url):
             status.is_expired = True
             status.error_code = 4100018
-            status.error_message = "分享链接已过期（转存时确认）"
+            status.error_message = "分享链接已过期（此前已确认失效）"
             return status
+
         info = self.extract_share_info(share_url)
         share_code = info.get("share_code")
         receive_code = info.get("receive_code")
 
+        if not share_code:
+            status.error_message = "无效的分享链接格式"
+            mark_share_unusable(share_url, status.error_message)
+            return status
+
         cached = self._share_status_cache.get(share_url)
         if isinstance(cached, dict):
             logger.debug(f"复用115分享状态缓存：{share_url}")
-            return ShareLinkStatus(**cached)
-
-        if not self.client:
-            status.error_message = "客户端未初始化"
-            return status
-
-        if not share_code:
-            status.error_message = "无效的分享链接格式"
-            return status
-
-        try:
-            # 使用 share_snap 接口检查分享状态
-            payload = {
-                "share_code": share_code,
-                "receive_code": receive_code or "",
-                "cid": 0,
-                "limit": 1,  # 只获取1条记录，用于验证
-                "offset": 0,
-            }
-            resp = self._rate_limited_call(
-                self.client.share_snap,
-                payload,
-                **self._ios_request_kwargs(app=False),
+            known = {f.name for f in dataclass_fields(ShareLinkStatus)}
+            return ShareLinkStatus(
+                **{k: v for k, v in cached.items() if k in known}
             )
 
-            # 检查响应状态
-            state = resp.get("state")
+        if time.time() < type(self)._snap_cooldown_until:
+            status.check_failed = True
+            status.error_message = "分享链接检测限流熔断中，放行走原流程"
+            return status
 
-            if state is True or state == 1:
-                # 分享有效
-                status.is_valid = True
-                status.error_code = 0
+        resp: Optional[Dict[str, Any]] = None
+        transport_error: Optional[Exception] = None
+        try:
+            resp = self._share_snap_unauthenticated(share_code, receive_code)
+        except Exception as error:
+            transport_error = error
+            if time.time() < type(self)._snap_cooldown_until:
+                # 刚被限流：不再登录态复核追加请求，直接放行
+                status.check_failed = True
+                status.error_message = f"{error}，放行走原流程"
+                return status
+            logger.debug(f"免登录分享检测失败，尝试登录态复核：{error}")
 
-                # 获取分享信息
-                data = resp.get("data", {})
-                share_info = data.get("shareinfo", {})
-                file_list = data.get("list", [])
+        if resp is not None:
+            status = self._status_from_snap(resp)
+            verdict = (
+                "valid" if status.is_valid
+                else classify_share_error(status.error_code, status.error_message)
+            )
+            if verdict == "unknown":
+                # 免登录结论不明（未知 errno）时用登录态复核，避免误杀
+                resp = None
+        if resp is None:
+            if not self.client:
+                status = ShareLinkStatus()
+                status.check_failed = True
+                status.error_message = (
+                    f"分享链接检测失败（{transport_error}），放行走原流程"
+                    if transport_error else "分享链接检测结论不明，放行走原流程"
+                )
+                return status
+            try:
+                resp = self._share_snap_authenticated(share_code, receive_code)
+            except Exception as error:
+                logger.warning(f"分享链接检测失败，放行走原流程：{error}")
+                status = ShareLinkStatus()
+                status.check_failed = True
+                status.error_message = f"检查分享状态异常: {error}"
+                return status
+            status = self._status_from_snap(resp)
 
-                status.file_count = int(data.get("count", len(file_list)))
-                status.share_info = {
-                    "share_title": share_info.get("share_title", ""),
-                    "share_state": share_info.get("share_state", ""),
-                    "file_count": status.file_count,
-                    "create_time": share_info.get("create_time", ""),
-                    "expire_time": share_info.get("expire_time", ""),
-                    "user_name": share_info.get("user_name", ""),
-                }
-            else:
-                # 分享无效，解析错误信息
-                status.is_valid = False
-                status.error_code = resp.get("errno", resp.get("errcode", -1))
-                status.error_message = resp.get("error", resp.get("message", "未知错误"))
-
-                # 根据错误码判断具体原因
-                error_msg_lower = status.error_message.lower()
-                error_msg = status.error_message
-
-                # 判断是否过期
-                if "过期" in error_msg or "expired" in error_msg_lower:
-                    status.is_expired = True
-
-                # 判断是否取消
-                if "取消" in error_msg or "cancel" in error_msg_lower:
+        if not status.is_valid:
+            verdict = classify_share_error(
+                status.error_code, status.error_message
+            )
+            logger.info(
+                f"分享链接无效: {status.error_message} "
+                f"(errno: {status.error_code}, 分类: {verdict})"
+            )
+            if verdict == "dead":
+                if status.error_code == 4100010:
                     status.is_cancelled = True
+                mark_share_expired(
+                    share_url, status.error_message, status.error_code
+                )
+            elif verdict in ("access_code", "invalid"):
+                mark_share_unusable(
+                    share_url, status.error_message, status.error_code
+                )
+            else:
+                # 两种方式都结论不明：不登记、不缓存、放行
+                status.check_failed = True
+                return status
+            self._discard_share_file_cache(share_url)
 
-                # 判断是否删除
-                if "删除" in error_msg or "不存在" in error_msg or "delete" in error_msg_lower:
-                    status.is_deleted = True
-
-                logger.info(f"分享链接无效: {status.error_message} (errno: {status.error_code})")
-
-        except Exception as e:
-            status.error_message = f"检查分享状态异常: {str(e)}"
-            logger.error(status.error_message)
-
-        if not status.error_message.startswith("检查分享状态异常"):
-            # 平台缓存走 pickle：只存纯数据，避免热重载后旧类实例无法序列化。
-            self._share_status_cache[share_url] = asdict(status)
-            if not status.is_valid:
-                self._discard_share_file_cache(share_url)
+        # 平台缓存走 pickle：只存纯数据，避免热重载后旧类实例无法序列化。
+        # 有效结论缓存 30 分钟（share_cache_ttl）；失效/不可用另有 24 小时登记。
+        self._share_status_cache[share_url] = asdict(status)
         return status
 
     def is_share_valid(self, share_url: str) -> bool:

@@ -3,6 +3,7 @@
 from .cloud import (
     CloudDriveCapability,
     CloudDriveCapabilityError,
+    CloudFileGoneError,
     CloudDrivePolicy,
     CloudFile,
     CloudDriveProvider,
@@ -40,6 +41,7 @@ __all__ = [
     "OwnerDelegator",
     "CloudDriveCapability",
     "CloudDriveCapabilityError",
+    "CloudFileGoneError",
     "CloudDrivePolicy",
     "CloudFile",
     "CloudDriveProvider",

@@ -484,10 +484,14 @@ class OfflineDownloadService(OwnerDelegator):
         )
         if not metadata:
             return None
+        try:
+            size = int(metadata.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
         return {
             "url": str(url).strip(),
             "name": metadata.get("display_name") or metadata["info_hash"],
-            "size": int(metadata.get("size") or 0),
+            "size": size,
             "hash": metadata["info_hash"],
             "metadata": metadata,
         }

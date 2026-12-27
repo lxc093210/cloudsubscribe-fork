@@ -15,18 +15,6 @@ from apscheduler.triggers.date import DateTrigger
 from fastapi import Depends
 
 from .. import OwnerDelegator
-from ..agent import (
-    CloudSubscribeCacheClearTool,
-    CloudSubscribeCheckinTool,
-    CloudSubscribeCheckinHistoryTool,
-    CloudSubscribeConfigUpdateTool,
-    CloudSubscribeLinksTool,
-    CloudSubscribePerformanceTool,
-    CloudSubscribeResourceSearchTool,
-    CloudSubscribeResourceSelectTool,
-    CloudSubscribeStatusTool,
-    CloudSubscribeSyncTool,
-)
 from ..config import UIConfig
 
 
@@ -144,6 +132,20 @@ class MoviePilotRegistration(OwnerDelegator):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "校验HDHive OAuth回调并换取用户Token",
+            },
+            {
+                "path": "/hdhaven/oauth/start",
+                "endpoint": self.api_vue_hdhaven_oauth_start,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "生成HDHaven OpenAPI用户授权链接",
+            },
+            {
+                "path": "/hdhaven/oauth/exchange",
+                "endpoint": self.api_vue_hdhaven_oauth_exchange,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "校验HDHaven OAuth回调并换取用户Token",
             },
             {
                 "path": "/checkin/overview",
@@ -555,17 +557,23 @@ class MoviePilotRegistration(OwnerDelegator):
     def get_agent_tools(self) -> List[Type]:
         if not self._enabled or not self._agent_enabled:
             return []
+        try:
+            from .. import agent
+        except ModuleNotFoundError as error:
+            if error.name not in ("app.agent", "app.agent.tools", "app.agent.tools.base", "app.agent.tools.tags"):
+                raise
+            return []
         return [
-            CloudSubscribeStatusTool,
-            CloudSubscribeSyncTool,
-            CloudSubscribeCheckinTool,
-            CloudSubscribeCheckinHistoryTool,
-            CloudSubscribeLinksTool,
-            CloudSubscribeResourceSearchTool,
-            CloudSubscribeResourceSelectTool,
-            CloudSubscribeCacheClearTool,
-            CloudSubscribeConfigUpdateTool,
-            CloudSubscribePerformanceTool,
+            agent.CloudSubscribeStatusTool,
+            agent.CloudSubscribeSyncTool,
+            agent.CloudSubscribeCheckinTool,
+            agent.CloudSubscribeCheckinHistoryTool,
+            agent.CloudSubscribeLinksTool,
+            agent.CloudSubscribeResourceSearchTool,
+            agent.CloudSubscribeResourceSelectTool,
+            agent.CloudSubscribeCacheClearTool,
+            agent.CloudSubscribeConfigUpdateTool,
+            agent.CloudSubscribePerformanceTool,
         ]
 
     @staticmethod
@@ -648,7 +656,7 @@ class MoviePilotRegistration(OwnerDelegator):
                     "name": "网盘订阅助手服务",
                     "trigger": CronTrigger.from_crontab(self._cron),
                     "func": self.sync_subscribes,
-                    "kwargs": {}
+                    "func_kwargs": {"scheduled_batch": True}
                 })
             except Exception as e:
                 logger.warning(f"Cron 表达式无效：{self._cron}，将回退默认 0 18-23 * * *。错误：{e}")
@@ -657,7 +665,7 @@ class MoviePilotRegistration(OwnerDelegator):
                     "name": "网盘订阅助手服务",
                     "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
                     "func": self.sync_subscribes,
-                    "kwargs": {}
+                    "func_kwargs": {"scheduled_batch": True}
                 })
         else:
             services.append({
@@ -665,7 +673,7 @@ class MoviePilotRegistration(OwnerDelegator):
                 "name": "网盘订阅助手服务",
                 "trigger": CronTrigger.from_crontab("0 18-23 * * *"),
                 "func": self.sync_subscribes,
-                "kwargs": {}
+                "func_kwargs": {"scheduled_batch": True}
             })
 
         services.append({

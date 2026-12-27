@@ -99,6 +99,14 @@ _COMPONENT_TYPES = (
 )
 
 
+def _clear_agent_tools_cache() -> None:
+    from app.core.plugin import PluginManager
+
+    clear_cache = getattr(PluginManager(), "clear_plugin_agent_tools_cache", None)
+    if callable(clear_cache):
+        clear_cache()
+
+
 class CloudSubscribe(_PluginBase):
     """网盘订阅助手插件。"""
 
@@ -109,7 +117,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.7.14.1"
+    plugin_version = "1.7.17.1"
     # 插件作者
     plugin_author = "odomu"
     # 作者主页
@@ -135,6 +143,8 @@ class CloudSubscribe(_PluginBase):
     _anime_pack_preferred: bool = True
     _offline_timeout: int = 30
     _cron: str = "0 18-23 * * *"
+    _batch_enabled: bool = True
+    _batch_count: int = 4
     _auto_subscribe_enabled: bool = False
     _auto_subscribe_onlyonce: bool = False
     _auto_subscribe_cron: str = "0 8 * * *"
@@ -185,6 +195,7 @@ class CloudSubscribe(_PluginBase):
     _batch_interval: float = 3
     _transfer_risk_cooldown: int = 1800
     _skip_other_season_dirs: bool = True
+    _share_link_check_enabled: bool = True
     _video_extensions: List[str] = [".mkv", ".mp4", ".avi", ".iso"]
     _subtitle_extensions: List[str] = [
         ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".smi", ".mks"
@@ -542,8 +553,7 @@ class CloudSubscribe(_PluginBase):
                 self._apply_notification_config(config)
                 self._get_component(MessageRoutingHook).install()
                 self._applied_config = copy.deepcopy(config)
-                from app.core.plugin import PluginManager
-                PluginManager().clear_plugin_agent_tools_cache()
+                _clear_agent_tools_cache()
                 logger.info("基础开关或扩展名/通知配置已热更新，网盘与搜索客户端保持运行")
                 return
         self.stop_service(preserve_subscribe_queue=not reset_runtime)
@@ -636,8 +646,7 @@ class CloudSubscribe(_PluginBase):
         action = "插件初始化" if reset_runtime else "插件配置已应用"
         self._applied_config = copy.deepcopy(config)
         self._sync_strm_proxy_server()
-        from app.core.plugin import PluginManager
-        PluginManager().clear_plugin_agent_tools_cache()
+        _clear_agent_tools_cache()
         logger.info(
             f"{action}：接管时段={self._block_start_time}~{self._block_end_time}, "
             f"平台下载策略={self._platform_download_policy}, "
@@ -727,6 +736,12 @@ class CloudSubscribe(_PluginBase):
         if self._cron and not self._cron_is_valid(self._cron):
             logger.warning(f"Cron 表达式无效：{self._cron}，已回退默认 0 18-23 * * *")
             self._cron = "0 18-23 * * *"
+
+        self._batch_enabled = bool(config.get("batch_enabled", True))
+        try:
+            self._batch_count = max(1, min(12, int(config.get("batch_count", 4) or 4)))
+        except (TypeError, ValueError):
+            self._batch_count = 4
 
         self._auto_subscribe_enabled = bool(config.get("auto_subscribe_enabled", False))
         self._auto_subscribe_onlyonce = bool(config.get("auto_subscribe_onlyonce", False))
@@ -838,6 +853,9 @@ class CloudSubscribe(_PluginBase):
         self._batch_interval = max(0, min(float(config.get("batch_interval", 3) or 0), 60))
         self._transfer_risk_cooldown = max(60, min(int(config.get("transfer_risk_cooldown", 1800) or 1800), 86400))
         self._skip_other_season_dirs = config.get("skip_other_season_dirs", True)
+        self._share_link_check_enabled = bool(
+            config.get("share_link_check_enabled", True)
+        )
         configured_video_exts, configured_sub_exts = MediaFileParser.configure_extensions(
             video_extensions=config.get("video_extensions"),
             subtitle_extensions=config.get("subtitle_extensions"),
@@ -861,6 +879,13 @@ class CloudSubscribe(_PluginBase):
         self._local_resource_path = str(config.get("local_resource_path", "") or "").strip()
 
         self._organize_after_transfer = bool(config.get("organize_after_transfer", True))
+        for key, default in (("transfer_movie_min_mb", 500), ("transfer_episode_min_mb", 0), ("transfer_max_mb", 0)):
+            try:
+                value = max(0, int(config.get(key, default) or 0))
+            except (ValueError, TypeError):
+                value = default
+            setattr(self, f"_{key}", value)
+        self._transfer_exclude_words = str(config.get("transfer_exclude_words") or "")
         self._organize_subtitles = bool(config.get("organize_subtitles", True))
         self._subtitle_traditional_to_simplified = bool(config.get("subtitle_traditional_to_simplified", False))
         self._anime_pack_preferred = bool(config.get("anime_pack_preferred", True))

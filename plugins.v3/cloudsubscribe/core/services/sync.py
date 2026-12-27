@@ -1,5 +1,6 @@
 """订阅同步执行与并发编排。"""
 
+import datetime
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event as ThreadEvent, Thread
@@ -459,6 +460,62 @@ class SyncExecutionService(OwnerDelegator):
                 self._subscribe_search_queue_shutdown.set()
             self._subscribe_search_pending.clear()
 
+    def _scheduled_hours(self):
+        """插件自身 cron 的小时槽位（排序去重）；解析不到返回空列表。"""
+        cron = str(getattr(self, "_cron", "") or "").strip()
+        fields = cron.split()
+        if len(fields) < 2:
+            return []
+        hours = set()
+        try:
+            for part in fields[1].split(","):
+                part = part.strip()
+                if not part or part == "*":
+                    continue
+                if "-" in part:
+                    start, end = part.split("-", 1)
+                    for hour in range(int(start), int(end) + 1):
+                        hours.add(hour)
+                else:
+                    hours.add(int(part))
+        except (TypeError, ValueError):
+            return []
+        return sorted(hours)
+
+    def _apply_scheduled_batch(self, subscribes):
+        """定时全量同步分批：按订阅 ID 取模分批，当前触发在本日 cron
+        槽位中的序号决定跑哪一批。
+
+        槽位序号取自插件自身 cron 的小时字段（如 8,10,18,20）：第 1 个
+        槽位跑第 1 批、第 2 个槽位跑第 2 批，依次轮转——批与批的间隔
+        就是 cron 里写好的间隔（当前一天两簇、簇内两批间隔 2 小时）。
+        解析不到 cron 时回退为按小时取模。手动执行与接管队列不经过
+        这里，仍按全量处理。
+        """
+        if not bool(getattr(self, "_batch_enabled", True)):
+            return subscribes
+        try:
+            batch_count = int(getattr(self, "_batch_count", 4) or 4)
+        except (TypeError, ValueError):
+            batch_count = 4
+        batch_count = max(1, min(12, batch_count))
+        if batch_count <= 1 or not subscribes:
+            return subscribes
+        now_hour = datetime.datetime.now().hour
+        batch_index = now_hour % batch_count
+        hours = self._scheduled_hours()
+        if hours and now_hour in hours:
+            batch_index = hours.index(now_hour) % batch_count
+        selected = [
+            item for item in subscribes
+            if int(getattr(item, "id", 0) or 0) % batch_count == batch_index
+        ]
+        logger.info(
+            f"分批执行：第 {batch_index + 1}/{batch_count} 批，"
+            f"本批 {len(selected)} 个订阅（共 {len(subscribes)} 个）"
+        )
+        return selected
+
     def _do_sync(
             self,
             subscribe_id: Optional[int] = None,
@@ -469,6 +526,7 @@ class SyncExecutionService(OwnerDelegator):
             history_search_targets: Optional[List[Dict[str, Any]]] = None,
             upgrade_request: Optional[Dict[str, Any]] = None,
             manual_upgrade: bool = False,
+            scheduled_batch: bool = False,
     ) -> bool:
         if self._stop_requested():
             logger.info("同步任务已收到停止请求，取消执行")
@@ -623,6 +681,8 @@ class SyncExecutionService(OwnerDelegator):
                     ]
                 else:
                     subscribes = subscribe_oper.list(subscribe_states or "N,R")
+                    if scheduled_batch:
+                        subscribes = self._apply_scheduled_batch(subscribes)
             for index, target in enumerate(history_search_targets or [], start=1):
                 subscribes.append(
                     self._sync_handler.build_transient_media_target(
@@ -1131,6 +1191,7 @@ class SyncExecutionService(OwnerDelegator):
             upgrade_request: Optional[Dict[str, Any]] = None,
             manual_upgrade: bool = False,
             wait_for_slot: bool = False,
+            scheduled_batch: bool = False,
             queue_revision: Optional[int] = None,
             result: Optional[Dict[str, Any]] = None,
             lock_acquired: bool = False,
@@ -1207,6 +1268,7 @@ class SyncExecutionService(OwnerDelegator):
                     history_search_targets=history_search_targets,
                     manual_upgrade=manual_upgrade,
                     upgrade_request=upgrade_request,
+                    scheduled_batch=scheduled_batch,
                 )
             except Exception as e:
                 logger.error(f"同步任务异常：{e}")

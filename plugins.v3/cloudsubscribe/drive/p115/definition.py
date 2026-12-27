@@ -107,6 +107,22 @@ class P115DriverDefinition(DriverDefinition):
             ),
             GroupSpec(
                 tab="115",
+                title="链接检测",
+                icon="mdi-link-check",
+                hint="转存前免登录检测所有搜索源的 115 分享链接是否有效；"
+                     "失效链接登记黑名单跳过，检测失败放行不堵转存。",
+                fields=[
+                    FieldSpec(
+                        key="share_link_check_enabled",
+                        label="转存前检测分享链接有效性",
+                        type="switch",
+                        default=True,
+                        cols=12,
+                    ),
+                ],
+            ),
+            GroupSpec(
+                tab="115",
                 title="请求超时",
                 icon="mdi-timer-cog-outline",
                 hint="仅作用于 115 网盘 API；0 表示该项不限制。",
