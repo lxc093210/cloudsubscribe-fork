@@ -1,5 +1,7 @@
 """HDHaven 统一网络请求、鉴权会话与风控客户端。"""
 
+import base64
+import os
 import re
 import threading
 import time
@@ -39,6 +41,22 @@ class HDHavenClient:
 
     DEFAULT_BASE_URL = "https://hdhaven.com"
     _SESSION_DATA_KEY = "hdhaven_auth_session"
+    # 站点 2026-12-26 起启用 WebCrypto 安全会话绑定：登录类接口带
+    # X-HDH-Device-Key（P-256 公钥 SPKI），其余 /api/ 接口带
+    # X-HDH-Proof（设备私钥对 METHOD\nPATH\nTS\nNONCE 的 ECDSA 签名），
+    # 缺失即报「当前浏览器不支持安全会话绑定」。以下路径集与站点前端一致。
+    _DEVICE_KEY_PATHS = frozenset({
+        "/api/auth/login", "/api/auth/register", "/api/auth/unfreeze",
+        "/api/account/telegram-login", "/api/account/telegram-webapp-login",
+        "/api/account/telegram-webapp-bind",
+    })
+    _PROOF_EXEMPT_PATHS = _DEVICE_KEY_PATHS | frozenset({
+        "/api/auth/logout", "/api/auth/registration-config",
+        "/api/auth/login-backdrop", "/api/auth/signup-code",
+        "/api/auth/invitation", "/api/account/services",
+        "/api/account/forgot", "/api/account/reset",
+        "/api/openapi/spec", "/api/openapi/quota",
+    })
 
     def __init__(
             self,
@@ -65,6 +83,9 @@ class HDHavenClient:
         self._lock = threading.RLock()
         self._turnstile_solver: Optional[HDHavenTurnstile] = None
         self._turnstile_site_key: str = ""
+        self._device_key = None
+        self._device_key_pem: str = ""
+        self._clock_offset_ms: float = 0.0
 
         self.account_key = account_key(self.username)
         session_key = f"hdhaven:{self.account_key}"
@@ -134,9 +155,15 @@ class HDHavenClient:
                 if value:
                     self._session.cookies.set(name, value)
                     valid = True
-            if valid:
+            pem = str(data.get("device_key_pem") or "")
+            if pem:
+                self._load_device_key(pem)
+            if valid and self._device_key is not None:
                 self.token = data.get("token") or "restored"
                 logger.debug("HDHaven 已恢复持久化登录状态")
+            elif valid:
+                # 旧会话未绑定设备密钥，签名 proof 必被拒，迫使重新登录绑定
+                logger.debug("HDHaven 持久化会话无设备密钥，将重新登录绑定")
         except Exception as error:
             logger.debug(f"HDHaven 恢复登录状态失败：{error}")
 
@@ -158,8 +185,13 @@ class HDHavenClient:
                     "base_url": self.base_url,
                     "token": str(token or self.token or ""),
                     "cookies": cookies,
+                    "device_key_pem": self._device_key_pem,
                     "updated_at": int(time.time()),
-                } if cookies else {},
+                } if cookies else {
+                    "username": self.username,
+                    "base_url": self.base_url,
+                    "device_key_pem": self._device_key_pem,
+                },
             )
         except Exception as error:
             logger.debug(f"HDHaven 持久化登录状态失败：{error}")
@@ -173,9 +205,75 @@ class HDHavenClient:
             pass
         if self._save_data_func:
             try:
-                self._save_data_func(self._SESSION_DATA_KEY, {})
+                self._save_data_func(self._SESSION_DATA_KEY, {
+                    "username": self.username,
+                    "base_url": self.base_url,
+                    "device_key_pem": self._device_key_pem,
+                })
             except Exception as error:
                 logger.debug(f"HDHaven 清理持久化登录状态失败：{error}")
+
+    @staticmethod
+    def _b64url(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def _load_device_key(self, pem: str) -> bool:
+        try:
+            from cryptography.hazmat.primitives import serialization
+            self._device_key = serialization.load_pem_private_key(
+                pem.encode("utf-8"), password=None
+            )
+            self._device_key_pem = pem
+            return True
+        except Exception as error:
+            logger.debug(f"HDHaven 设备密钥加载失败，将重新生成：{error}")
+            self._device_key = None
+            self._device_key_pem = ""
+            return False
+
+    def _ensure_device_key(self):
+        if self._device_key is None:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            self._device_key = ec.generate_private_key(ec.SECP256R1())
+            self._device_key_pem = self._device_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode("ascii")
+        return self._device_key
+
+    def _device_key_header(self) -> str:
+        from cryptography.hazmat.primitives import serialization
+        spki = self._ensure_device_key().public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return self._b64url(spki)
+
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        clean = str(path or "").split("?")[0].rstrip("/")
+        return clean or "/"
+
+    def _proof_header(self, method: str, path: str) -> str:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+        ts = int((time.time() * 1000 + self._clock_offset_ms) / 1000)
+        nonce = self._b64url(os.urandom(12))
+        message = f"{method.upper()}\n{self._normalize_path(path)}\n{ts}\n{nonce}".encode("utf-8")
+        der = self._ensure_device_key().sign(message, ec.ECDSA(hashes.SHA256()))
+        r, s = utils.decode_dss_signature(der)
+        raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        return f"{ts}.{nonce}.{self._b64url(raw)}"
+
+    def _security_headers(self, method: str, path: str) -> Dict[str, str]:
+        clean = self._normalize_path(path)
+        if clean in self._DEVICE_KEY_PATHS:
+            return {"X-HDH-Device-Key": self._device_key_header()}
+        if clean.startswith("/api/") and clean not in self._PROOF_EXEMPT_PATHS:
+            return {"X-HDH-Proof": self._proof_header(method, clean)}
+        return {}
 
     @staticmethod
     def _response_snippet(resp: Any, limit: int = 160) -> str:
@@ -253,6 +351,7 @@ class HDHavenClient:
                 "POST",
                 urljoin(self.base_url, "/api/auth/login"),
                 json=payload,
+                headers=self._security_headers("POST", "/api/auth/login"),
                 proxies=self._proxies,
                 timeout=15,
                 retry_connection_errors=False,
@@ -292,6 +391,7 @@ class HDHavenClient:
             timeout: int = 15,
             auto_login: bool = True,
             _retried: bool = False,
+            _clock_retried: bool = False,
     ) -> requests.Response:
         remaining = self.cooldown_remaining
         if remaining > 0:
@@ -307,7 +407,7 @@ class HDHavenClient:
             self.login()
 
         full_url = urljoin(self.base_url, path)
-        req_headers = dict(headers or {})
+        req_headers = {**self._security_headers(method, path), **dict(headers or {})}
 
         try:
             resp = gated_idempotent_request(
@@ -356,6 +456,20 @@ class HDHavenClient:
                     _retried=True,
                 )
             raise HDHavenWebError(f"HDHaven 请求网络失败：{err}") from err
+
+        if resp.status_code == 409 and not _clock_retried:
+            try:
+                body = resp.json() or {}
+            except Exception:
+                body = {}
+            server_time = body.get("server_time")
+            if body.get("code") == "SESSION_PROOF_CLOCK" and isinstance(server_time, (int, float)):
+                if server_time > 16e11:
+                    self._clock_offset_ms = float(server_time) - time.time() * 1000
+                return self.request(
+                    method, path, params, json_data, headers, timeout,
+                    auto_login=False, _retried=_retried, _clock_retried=True,
+                )
 
         if is_cloudflare_challenge(resp.text, resp.status_code, resp.headers):
             self._request_gate.activate_cooldown(120, status=resp.status_code, reason="接口触发Cloudflare质询")
