@@ -813,12 +813,6 @@ class PageApi(OwnerDelegator):
     ) -> dict:
         """获取平台推荐榜单媒体列表（供网盘资源页面展示，支持平台级 TTL 缓存）。"""
         source_key = str(source or "tmdb_trending").strip().lower()
-        # 补丁 0024：非 TMDB 榜单（豆瓣/Bangumi/AniList）条目只有来源原生 ID，
-        # 而媒体库条目以 TMDB 身份入库，按豆瓣/Bangumi ID 直查永远匹配不上，
-        # 导致除流行趋势外各页签不显示「已入库」。前端不传 resolve_identity，
-        # 后端对非 TMDB 源默认开启身份补全（recognize 带缓存，结果进榜单 TTL 缓存）。
-        if not source_key.startswith("tmdb"):
-            resolve_identity = True
         page = max(1, int(page or 1))
         count = max(10, min(60, int(count or 24)))
         cache_key = f"{source_key}:{page}:{count}:identity={int(bool(resolve_identity))}"
@@ -1032,8 +1026,6 @@ class PageApi(OwnerDelegator):
         }
         identity_cache = {}
         for media_item in media_items if resolve_identity else []:
-            if media_item.get("tmdb_id"):
-                continue
             source_alias = source_aliases.get(source_key)
             if not source_alias:
                 if source_key.startswith("douban_"):
@@ -1069,7 +1061,7 @@ class PageApi(OwnerDelegator):
                         if media_item.get("media_type") == "tv"
                         else MediaType.MOVIE
                     )
-                    recognized_media = recognize_media(
+                    identity_cache[cache_key] = recognize_media(
                         media_chain,
                         meta=meta_obj,
                         mtype=media_type,
@@ -1077,27 +1069,6 @@ class PageApi(OwnerDelegator):
                         media_id=str(source_id),
                         cache=True,
                     )
-                    # 补丁 0024 续：按豆瓣/Bangumi/AniList 原生 ID 识别只回来源
-                    # 自身身份、不带 tmdb_id，查库仍匹配不上。与订阅链
-                    # _recognize 同款兜底：无 tmdb_id 时按标题+年份再识别一次
-                    # 补 TMDB 身份（识别带缓存）。
-                    if recognized_media is not None and not getattr(
-                        recognized_media, "tmdb_id", None
-                    ):
-                        year_value = str(media_item.get("year") or "").strip()
-                        if year_value.isdigit():
-                            meta_obj.year = year_value
-                        tmdb_media = recognize_media(
-                            media_chain,
-                            meta=meta_obj,
-                            mtype=media_type,
-                            cache=True,
-                        )
-                        if tmdb_media is not None and getattr(
-                            tmdb_media, "tmdb_id", None
-                        ):
-                            recognized_media = tmdb_media
-                    identity_cache[cache_key] = recognized_media
                 except Exception as error:
                     logger.debug(
                         f"补充推荐媒体身份失败 [{source_name}:{source_id}]：{error}"

@@ -329,15 +329,33 @@ class GuanyingClient:
     def get_resources(self, media_dir: str, media_id: str) -> Dict[str, Any]:
         if media_dir not in {"mv", "tv", "ac"} or not re.fullmatch(r"[A-Za-z0-9_-]+", str(media_id or "")):
             raise GuanyingError("观影详情参数无效", "guanying_invalid_detail")
-        response = self._authorized_get(f"/res/downurl/{media_dir}/{media_id}")
-        try:
-            payload = response.json()
-        except Exception as error:
-            raise GuanyingError("观影资源响应解析失败", "guanying_resource_parse_error") from error
-        if not isinstance(payload, dict) or int(payload.get("code") or 0) not in (0, 200):
-            message = str((payload or {}).get("msg") or "资源接口返回异常")
-            raise GuanyingError(f"观影资源获取失败: {message}", "guanying_resource_failed")
-        return payload
+        # 2026-12-28 站点把资源接口拆成 ?tab=pan（网盘）/ ?tab=bt（磁力），
+        # 不带 tab 只返回裸 0；两个 tab 分别取再合并成旧的整体 payload。
+        merged: Dict[str, Any] = {"code": 200}
+        errors: List[str] = []
+        for tab in ("pan", "bt"):
+            response = self._authorized_get(
+                f"/res/downurl/{media_dir}/{media_id}", params={"tab": tab}
+            )
+            try:
+                payload = response.json()
+            except Exception as error:
+                raise GuanyingError("观影资源响应解析失败", "guanying_resource_parse_error") from error
+            if not isinstance(payload, dict) or int(payload.get("code") or 0) not in (0, 200):
+                message = str((payload or {}).get("msg") or "") if isinstance(payload, dict) else ""
+                code = payload.get("code") if isinstance(payload, dict) else payload
+                errors.append(f"{tab}: code={code} {message}".strip())
+                continue
+            for key in ("panlist", "downlist"):
+                if isinstance(payload.get(key), dict):
+                    merged[key] = payload[key]
+        if errors and "panlist" not in merged and "downlist" not in merged:
+            raise GuanyingError(
+                f"观影资源获取失败: {'; '.join(errors)}", "guanying_resource_failed"
+            )
+        if errors:
+            logger.warning(f"观影资源部分 tab 获取失败（已用另一 tab 结果）：{'; '.join(errors)}")
+        return merged
 
     def clear_cache(self) -> Dict[str, int]:
         return {"session": 0}
