@@ -14,3 +14,6 @@
 ## 验证
 - py_compile 通过。
 - 未部署 NAS、未推 GitHub（待用户批准）。部署后验证：打开正在热映，已入库影片（如泥面人）应显示绿标；接口 /resource/recommend?source=douban_movie_showing 条目 in_library 应有 True。
+
+## 续（1.7.17.4，部署实测后补）
+1.7.17.3 部署后接口实测：正在热映 20 条 tmdb_id 仍全空、in_library 0 命中——按豆瓣原生 ID recognize 只回豆瓣身份、不交叉 TMDB。补标题+年份二次识别（与订阅链 _recognize 同款兜底）后升 1.7.17.4。

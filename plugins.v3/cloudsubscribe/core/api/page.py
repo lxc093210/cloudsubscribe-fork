@@ -1069,7 +1069,7 @@ class PageApi(OwnerDelegator):
                         if media_item.get("media_type") == "tv"
                         else MediaType.MOVIE
                     )
-                    identity_cache[cache_key] = recognize_media(
+                    recognized_media = recognize_media(
                         media_chain,
                         meta=meta_obj,
                         mtype=media_type,
@@ -1077,6 +1077,27 @@ class PageApi(OwnerDelegator):
                         media_id=str(source_id),
                         cache=True,
                     )
+                    # 补丁 0024 续：按豆瓣/Bangumi/AniList 原生 ID 识别只回来源
+                    # 自身身份、不带 tmdb_id，查库仍匹配不上。与订阅链
+                    # _recognize 同款兜底：无 tmdb_id 时按标题+年份再识别一次
+                    # 补 TMDB 身份（识别带缓存）。
+                    if recognized_media is not None and not getattr(
+                        recognized_media, "tmdb_id", None
+                    ):
+                        year_value = str(media_item.get("year") or "").strip()
+                        if year_value.isdigit():
+                            meta_obj.year = year_value
+                        tmdb_media = recognize_media(
+                            media_chain,
+                            meta=meta_obj,
+                            mtype=media_type,
+                            cache=True,
+                        )
+                        if tmdb_media is not None and getattr(
+                            tmdb_media, "tmdb_id", None
+                        ):
+                            recognized_media = tmdb_media
+                    identity_cache[cache_key] = recognized_media
                 except Exception as error:
                     logger.debug(
                         f"补充推荐媒体身份失败 [{source_name}:{source_id}]：{error}"
