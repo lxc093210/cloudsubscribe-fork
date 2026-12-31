@@ -12,6 +12,7 @@ from .utils import candidate_progress
 from ...core import OwnerDelegator
 from ...core.media import get_transfer_history_by, media_identity, tmdb_id_of
 from ...drive.common import format_size
+from ...utils.demand import UnlockGate, sort_candidates
 
 
 class MovieSyncProcessor(OwnerDelegator):
@@ -325,8 +326,13 @@ class MovieSyncProcessor(OwnerDelegator):
                 logger.info(f"未找到电影 {mediainfo.title} 的可处理资源")
                 return transferred_count
 
-            if is_best_version:
+            # 需求排序：纯按质量（画质关键词+体积），积分不参与排序；
+            # 只解锁质量最好的，失败才解锁次优（门控熔断兜底）。
+            if not manual_resources:
+                candidate_resources = sort_candidates(candidate_resources)
+            elif is_best_version:
                 candidate_resources = self._fork_sort_candidates(candidate_resources)
+            unlock_gate = UnlockGate()
 
             self._set_task_phase(subscribe, "筛选候选资源", 65)
             search_label = self._search_handler._search_label(
@@ -343,6 +349,7 @@ class MovieSyncProcessor(OwnerDelegator):
 
             # 遍历搜索结果，尝试找到并转存电影
             movie_transferred = False
+            pending_gate_resource = None
             total_candidates = max(1, len(candidate_resources))
             for resource_index, resource in enumerate(candidate_resources):
                 if movie_transferred or self._stop_requested():
@@ -359,6 +366,18 @@ class MovieSyncProcessor(OwnerDelegator):
 
                 share_url = resource.get("url", "")
                 resource_title = resource.get("title", "")
+                if not manual_resources:
+                    allowed, skip_reason = unlock_gate.check(resource)
+                    if not allowed:
+                        logger.info(
+                            f"电影 {mediainfo.title} 跳过候选"
+                            f"（{skip_reason}）：{resource_title}"
+                        )
+                        continue
+                    # 上一候选未转成即无收益，结算后再试次优
+                    if pending_gate_resource is not None:
+                        unlock_gate.record(pending_gate_resource, gained=False)
+                    pending_gate_resource = resource
 
                 # 检查是否是刚搜索出尚未真正解锁的延期解锁资源
                 if (resource.get("need_unlock") or resource.get("need_access")) and not share_url:
