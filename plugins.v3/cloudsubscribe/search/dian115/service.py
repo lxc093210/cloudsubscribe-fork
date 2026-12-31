@@ -276,6 +276,9 @@ class Dian115SearchService(OwnerDelegator):
             "is_unlocked": is_unlocked,
             "is_free": unlock_points <= 0,
             "preview_episodes": preview_episodes,
+            # file_list/episodes 来自站点分享元数据，集数可信：
+            # 解锁前可据此拦截不覆盖缺集的候选，零积分。
+            "preview_episodes_authoritative": bool(file_list or episodes),
             "identity_verified": True,
             "can_preview": bool(file_list or url),
             "supports_file_preview": bool(file_list or url),
@@ -490,6 +493,11 @@ class Dian115SearchService(OwnerDelegator):
                 )
                 return url
             except Dian115Error as error:
+                if error.code in {"turnstile_failed", "turnstile_required"}:
+                    # 验证类失败（补丁 0030）：token 没拿到、解锁请求
+                    # 未发出、未花积分。标记给懒解锁门控结算时识别，
+                    # 不计入连续无收益熔断。
+                    candidate["_unlock_verification_failed"] = True
                 logger.error(
                     f"{prefix} 解锁失败："
                     f"[{error.code or error.status_code or 'request'}] {error}"

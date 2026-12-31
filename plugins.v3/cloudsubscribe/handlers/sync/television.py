@@ -9,6 +9,8 @@ from app.utils.string import StringUtils
 
 from .utils import candidate_progress, normalize_season
 from ...core import OwnerDelegator
+from ...utils.demand import (UnlockGate, aired_episode_cap,
+                               candidate_score, sort_candidates)
 from ...utils.episodes import season_total_episodes
 
 
@@ -186,6 +188,21 @@ class TelevisionSyncProcessor(OwnerDelegator):
                     if episode >= subscribe.start_episode
                 ]
 
+            # 未播集不算缺集：有逐集播出日期时按已播上限收窄需求，
+            # 无可靠数据时不猜测，靠解锁门控按当前缺集复核兜底。
+            aired_cap = aired_episode_cap(mediainfo, season)
+            if aired_cap is not None and missing_episodes:
+                unaired = [ep for ep in missing_episodes if ep > aired_cap]
+                if unaired:
+                    missing_episodes = [
+                        ep for ep in missing_episodes if ep <= aired_cap
+                    ]
+                    logger.info(
+                        f"{mediainfo.title_year} S{season:02d} 已播至 "
+                        f"E{aired_cap:02d}，未播 "
+                        f"{self._format_episode_ranges(set(unaired))} "
+                        "不算缺集，本轮不搜索不解锁"
+                    )
             logger.debug(
                 f"{mediainfo.title_year} S{season:02d} 待转存剧集："
                 f"{self._format_episode_ranges(set(missing_episodes))}"
@@ -261,7 +278,27 @@ class TelevisionSyncProcessor(OwnerDelegator):
             resource_batches = self._build_transfer_resource_batches(
                 enabled_sources, prefetched_results
             )
+            if not manual_resources:
+                # 排序纯按质量：批次按批内最高质量分排，含质量最好
+                # 候选的批次先处理（解锁目标=质量第一名，积分不参与
+                # 排序）；跨盘批次保持最后。批次内同样按质量排序。
+                resource_batches = sorted(
+                    resource_batches,
+                    key=lambda batch: (
+                        batch[2],
+                        -max((candidate_score(r, missing_episodes, season)
+                              for r in batch[1]), default=0),
+                    ),
+                )
+                resource_batches = [
+                    (source, sort_candidates(items, missing_episodes, season),
+                     is_cross)
+                    for source, items, is_cross in resource_batches
+                ]
+            unlock_gate = UnlockGate()
             seen_share_urls = set()
+            pending_gate_resource = None
+            pending_gate_missing = set()
             search_label = self._search_handler._search_label(
                 mediainfo, MediaType.TV, season
             )
@@ -303,6 +340,13 @@ class TelevisionSyncProcessor(OwnerDelegator):
 
                 # 遍历搜索结果
                 for resource_index, resource in enumerate(candidate_resources):
+                    if pending_gate_resource is not None:
+                        unlock_gate.record(
+                            pending_gate_resource,
+                            gained=set(missing_episodes) < pending_gate_missing
+                            or len(missing_episodes) < len(pending_gate_missing),
+                        )
+                        pending_gate_resource = None
                     if self._stop_requested():
                         break
                     processed_candidates += 1
@@ -317,7 +361,19 @@ class TelevisionSyncProcessor(OwnerDelegator):
 
                     share_url = resource.get("url", "")
                     resource_title = resource.get("title", "")
+                    if not manual_resources and not discover_manual_episodes:
+                        allowed, skip_reason = unlock_gate.check(
+                            resource, missing_episodes, season
+                        )
+                        if not allowed:
+                            logger.info(
+                                f"{search_prefix} 跳过候选（{skip_reason}）："
+                                f"{resource_title}"
+                            )
+                            continue
 
+                    pending_gate_resource = resource
+                    pending_gate_missing = set(missing_episodes)
                     share_url = self._resolve_candidate_resource_url(
                         candidate_resources,
                         resource_index,
@@ -753,6 +809,12 @@ class TelevisionSyncProcessor(OwnerDelegator):
                         )
                         continue
 
+                if pending_gate_resource is not None:
+                    unlock_gate.record(
+                        pending_gate_resource,
+                        gained=len(missing_episodes) < len(pending_gate_missing),
+                    )
+                    pending_gate_resource = None
                 if offline_submit_queue:
                     self._clear_task_search_state(subscribe)
                     successful_pending_keys = self._submit_offline_packages(

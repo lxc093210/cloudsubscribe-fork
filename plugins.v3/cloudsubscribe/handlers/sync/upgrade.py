@@ -13,6 +13,8 @@ from app.utils.string import StringUtils
 
 from .utils import extract_ed2k_filename
 from ...core import OwnerDelegator
+from ...utils.demand import (UnlockGate, aired_episode_cap,
+                               candidate_score, sort_candidates)
 
 
 class UpgradeService(OwnerDelegator):
@@ -189,6 +191,16 @@ class UpgradeService(OwnerDelegator):
 
             if all_expected_episodes and target_episodes is None:
                 missing_eps = sorted(all_expected_episodes - set(local_scores.keys()))
+                aired_cap = aired_episode_cap(mediainfo, season)
+                if aired_cap is not None:
+                    unaired = [ep for ep in missing_eps if ep > aired_cap]
+                    if unaired:
+                        missing_eps = [ep for ep in missing_eps if ep <= aired_cap]
+                        logger.info(
+                            f"{upgrade_log_prefix} 已播至 E{aired_cap:02d}，"
+                            f"未播 {self._format_episode_ranges(set(unaired))} "
+                            "不算缺集，本轮不搜索不解锁"
+                        )
                 if missing_eps:
                     logger.info(
                         f"{upgrade_log_prefix} 缺失 {len(missing_eps)} 集："
@@ -259,8 +271,27 @@ class UpgradeService(OwnerDelegator):
             upgrade_queued = 0  # 已提交但需等下载完成的离线洗版集数
             upgrade_episodes = set()  # 记录已升级的集号，用于更新 note
 
+            if not manual_resources:
+                # 排序纯按质量：含质量最好候选的批次先处理，跨盘最后
+                resource_batches = sorted(
+                    resource_batches,
+                    key=lambda batch: (
+                        batch[2],
+                        -max((candidate_score(r, episodes_to_search, season)
+                              for r in batch[1]), default=0),
+                    ),
+                )
+            unlock_gate = UnlockGate()
+            pending_gate_resource = None
+            pending_gate_episodes = set()
             for source, candidate_resources, is_cross_batch in resource_batches:
-                candidate_resources = self._fork_sort_candidates(candidate_resources)
+                candidate_resources = (
+                    sort_candidates(
+                        candidate_resources, episodes_to_search, season
+                    )
+                    if not manual_resources
+                    else self._fork_sort_candidates(candidate_resources)
+                )
                 if self._stop_requested():
                     break
                 if not episodes_to_search:
@@ -272,6 +303,13 @@ class UpgradeService(OwnerDelegator):
                 )
 
                 for resource_index, resource in enumerate(candidate_resources):
+                    if pending_gate_resource is not None:
+                        unlock_gate.record(
+                            pending_gate_resource,
+                            gained=len(episodes_to_search)
+                            < len(pending_gate_episodes),
+                        )
+                        pending_gate_resource = None
                     if self._stop_requested():
                         break
                     if not episodes_to_search:
@@ -279,6 +317,18 @@ class UpgradeService(OwnerDelegator):
                     share_url = resource.get("url", "")
                     resource_title = resource.get("title", "")
                     pending_episodes = tuple(episodes_to_search)
+                    if not manual_resources:
+                        allowed, skip_reason = unlock_gate.check(
+                            resource, episodes_to_search, season
+                        )
+                        if not allowed:
+                            logger.info(
+                                f"{upgrade_log_prefix} 跳过候选"
+                                f"（{skip_reason}）：{resource_title}"
+                            )
+                            continue
+                        pending_gate_resource = resource
+                        pending_gate_episodes = set(episodes_to_search)
 
                     if (resource.get("need_unlock") or resource.get("need_access")) and not share_url:
                         resource_ref = resource.get("resource_ref")

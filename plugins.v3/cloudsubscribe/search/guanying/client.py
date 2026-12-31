@@ -265,6 +265,12 @@ class GuanyingClient:
                 if int(payload.get("code") or 0) == 200:
                     break
                 message = str(payload.get("msg") or payload.get("message") or "登录失败")
+                if "已处于登录状态" in message:
+                    # 会话 cookie 其实有效，只是 check_login 误判失效后
+                    # 强制重登被站点拒绝（补丁 0030）：认作登录成功，
+                    # 继续用现有会话。只认这一明确文案，其余失败照旧抛错。
+                    logger.info("观影站点提示已处于登录状态，沿用现有会话")
+                    break
                 if "验证码" in message or "captcha" in message.casefold():
                     raise GuanyingError("观影登录需要验证码，请稍后在网页确认账号状态再测试", "guanying_captcha_required")
                 raise GuanyingError(f"观影登录失败: {message}", "guanying_login_failed")
