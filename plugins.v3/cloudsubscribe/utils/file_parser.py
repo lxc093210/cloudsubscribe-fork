@@ -36,7 +36,7 @@ class TransferFileFilter:
 class MediaFileParser:
     """文件结构和命名解析"""
 
-    DEFAULT_VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".iso"})
+    DEFAULT_VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".iso", ".m2ts"})
     DEFAULT_SUBTITLE_EXTENSIONS = frozenset({
         ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".smi", ".mks",
     })
@@ -265,6 +265,9 @@ class MediaFileParser:
                     item.get("children") or [], relative_path
                 )
             else:
+                # 网盘适配器也会返回扁平列表，版本信息可能仅在父目录中。
+                if not parent_path:
+                    relative_path = item.get("relative_path") or relative_path
                 if relative_path and isinstance(item, dict):
                     item.setdefault("_relative_path", relative_path)
                     if parent_path:
@@ -277,6 +280,4 @@ class MediaFileParser:
                         enriched["parent_path"] = parent_path
                     yield enriched
                 else:
-                    if isinstance(item, dict) and item.get("relative_path"):
-                        item.setdefault("_relative_path", item["relative_path"])
                     yield item
