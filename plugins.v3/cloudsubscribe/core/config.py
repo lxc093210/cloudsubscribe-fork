@@ -126,7 +126,7 @@ class UIConfig:
             "transfer_exclude_words": "",
             "organize_subtitles": True,
             "subtitle_traditional_to_simplified": False,
-            "video_extensions": [".mkv", ".mp4", ".avi", ".iso"],
+            "video_extensions": [".mkv", ".mp4", ".avi", ".iso", ".m2ts"],
             "subtitle_extensions": [
                 ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".smi", ".mks",
             ],
@@ -519,7 +519,7 @@ class UIConfig:
             return result if result else list(defaults)
 
         target["video_extensions"] = _clean_ext_list(
-            target.get("video_extensions"), [".mkv", ".mp4", ".avi", ".iso"]
+            target.get("video_extensions"), [".mkv", ".mp4", ".avi", ".iso", ".m2ts"]
         )
         target["subtitle_extensions"] = _clean_ext_list(
             target.get("subtitle_extensions"),

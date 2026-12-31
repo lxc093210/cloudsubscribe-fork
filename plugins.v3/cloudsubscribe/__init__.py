@@ -71,7 +71,7 @@ from .utils.cloudflare import (
     configure_cf_solver,
 )
 from .utils.file_parser import MediaFileParser
-from .utils.http_client import build_proxy_url, validate_proxy_address
+from .utils.http_client import RequestGate, build_proxy_url, validate_proxy_address
 
 _COMPONENT_TYPES = (
     PageApi,
@@ -117,7 +117,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.7.17.5"
+    plugin_version = "1.7.19.4"
     # 插件作者
     plugin_author = "odomu"
     # 作者主页
@@ -196,7 +196,7 @@ class CloudSubscribe(_PluginBase):
     _transfer_risk_cooldown: int = 1800
     _skip_other_season_dirs: bool = True
     _share_link_check_enabled: bool = True
-    _video_extensions: List[str] = [".mkv", ".mp4", ".avi", ".iso"]
+    _video_extensions: List[str] = [".mkv", ".mp4", ".avi", ".iso", ".m2ts"]
     _subtitle_extensions: List[str] = [
         ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".smi", ".mks"
     ]
@@ -464,6 +464,7 @@ class CloudSubscribe(_PluginBase):
                 store.save_config(dict(config))
             store.mark_config_migrated()
         stored_config = store.load_config()
+        RequestGate.cooldown_store = store
         self._apply_plugin_config(stored_config, reset_runtime=True)
 
     def _apply_plugin_config(
@@ -1138,6 +1139,8 @@ class CloudSubscribe(_PluginBase):
         try:
             store = self.__dict__.get("_cloudsubscribe_data_store")
             if store:
+                if RequestGate.cooldown_store is store:
+                    RequestGate.cooldown_store = None
                 store.close()
         except Exception as error:
             logger.debug(f"关闭插件独立数据库失败：{error}")
