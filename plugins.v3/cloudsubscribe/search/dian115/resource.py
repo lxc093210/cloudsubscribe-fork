@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 from app.log import logger
 
 from .client import Dian115Client, Dian115Error
-from .security import resource_path, share_path
+from .security import share_path
 from ...utils.cache import (
     cached_resource_call,
     create_platform_ttl_cache,
@@ -20,6 +20,10 @@ class Dian115ResourceService:
 
     _DETAIL_CACHE_TTL = 10 * 60
     _DETAIL_CACHE_LIMIT = 512
+    # MADREEL 新站（m.dian115.com）资源 key 改为服务端签发的不透明令牌，
+    # 旧 XOR 合成 key 被 resource-detail 以 bad_request 拒绝（fork 补丁 0031）。
+    # key 只能从 tmdb/search 返回的 detail_url 取得，按媒体缓存复用。
+    _KEY_CACHE_TTL = 6 * 60 * 60
 
     def __init__(self, client: Dian115Client):
         self._client = client
@@ -31,6 +35,7 @@ class Dian115ResourceService:
         )
         self._detail_locks = tuple(threading.Lock() for _ in range(32))
         self._lock = threading.RLock()
+        self._key_cache: Dict[Any, Any] = {}
 
     def matches_client(self, client: Dian115Client) -> bool:
         return self._client is client
@@ -39,7 +44,103 @@ class Dian115ResourceService:
         with self._lock:
             count = len(list(self._detail_cache.items()))
             self._detail_cache.clear()
+            self._key_cache.clear()
             return count
+
+    def _request_detail(self, key: str) -> Dict[str, Any]:
+        return self._client.request_json(
+            "GET",
+            "/api/portal/resource-detail",
+            f"/r/{key}",
+            params={"key": key},
+        )
+
+    @staticmethod
+    def _key_from_detail_url(value: Any) -> str:
+        url = str(value or "").strip()
+        if url.startswith("/r/") and len(url) > 3:
+            return url[3:].split("?", 1)[0].split("/", 1)[0]
+        return ""
+
+    def _resolve_resource_key(
+            self,
+            tmdb_id: int,
+            media_type: str,
+            force_refresh: bool = False,
+    ) -> str:
+        """向服务端获取资源 key（新站 key 不可本地合成，见补丁 0031）。"""
+        cache_id = (int(tmdb_id), str(media_type or ""))
+        with self._lock:
+            cached = self._key_cache.get(cache_id)
+            if cached and not force_refresh and cached[1] > time.time():
+                return cached[0]
+        detail_payload = self._client.request_json(
+            "GET",
+            "/api/portal/tmdb/detail",
+            "/discover",
+            params={"tmdb_id": int(tmdb_id), "media_type": media_type},
+        )
+        detail = detail_payload.get("detail") or {}
+        titles = []
+        for field in ("title", "original_title"):
+            title = str(detail.get(field) or "").strip()
+            if title and title not in titles:
+                titles.append(title)
+        key = ""
+        for title in titles:
+            for page in (1, 2):
+                payload = self._client.request_json(
+                    "GET",
+                    "/api/portal/tmdb/search",
+                    "/discover",
+                    params={"q": title, "page": page},
+                )
+                items = payload.get("items") or []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if (
+                            int(item.get("tmdb_id") or 0) == int(tmdb_id)
+                            and str(item.get("media_type") or "") == media_type
+                    ):
+                        key = self._key_from_detail_url(item.get("detail_url"))
+                        if key:
+                            break
+                if key or not items:
+                    break
+            if key:
+                break
+        if not key:
+            # 兜底：resources 关键词列表里按 tmdb_id 匹配 detail_url。
+            for title in titles:
+                payload = self._client.request_json(
+                    "GET",
+                    "/api/portal/resources",
+                    "/discover",
+                    params={"q": title},
+                )
+                for item in payload.get("items") or []:
+                    resource = (item or {}).get("resource") or {}
+                    if (
+                            int(resource.get("tmdb_id") or 0) == int(tmdb_id)
+                            and str(resource.get("media_type") or "") == media_type
+                    ):
+                        key = self._key_from_detail_url(
+                            resource.get("detail_url")
+                        )
+                        if key:
+                            break
+                if key:
+                    break
+        if not key:
+            raise Dian115Error(
+                f"Dian115 未找到资源地址：tmdb={int(tmdb_id)}，"
+                f"type={media_type}",
+                code="resource_key_not_found",
+            )
+        with self._lock:
+            self._key_cache[cache_id] = (key, time.time() + self._KEY_CACHE_TTL)
+        return key
 
     def resource_detail(
             self,
@@ -57,18 +158,23 @@ class Dian115ResourceService:
         )
 
         def load_detail() -> Dict[str, Any]:
-            path = resource_path(
-                normalized_type, normalized_id, normalized_season
-            )
-            key = path.rsplit("/", 1)[-1]
-            payload = self._client.request_json(
-                "GET",
-                "/api/portal/resource-detail",
-                path,
-                params={"key": key},
-            )
+            key = self._resolve_resource_key(normalized_id, normalized_type)
+            try:
+                payload = self._request_detail(key)
+            except Dian115Error as error:
+                if error.code != "bad_request":
+                    raise
+                # 缓存 key 可能已被站点轮换：失效后重新向服务端取一次。
+                logger.debug(
+                    f"Dian115 资源 key 失效，重新获取：tmdb={normalized_id}，"
+                    f"type={normalized_type}"
+                )
+                key = self._resolve_resource_key(
+                    normalized_id, normalized_type, force_refresh=True
+                )
+                payload = self._request_detail(key)
             payload["resource_key"] = key
-            payload["resource_path"] = path
+            payload["resource_path"] = f"/r/{key}"
             return payload
 
         def log_cache_hit(waited: bool = False) -> None:

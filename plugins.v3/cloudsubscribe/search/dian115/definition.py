@@ -28,6 +28,9 @@ class Dian115SourceDefinition(SearchSourceDefinition):
     @classmethod
     def configure_owner(cls, owner: Any, config: Dict[str, Any]) -> None:
         value = lambda key, default=None: cls.config_value(owner.__dict__, key, default)
+        owner._dian115_base_url = str(
+            value("dian115_base_url", "") or ""
+        ).strip().rstrip("/") or Dian115Client.BASE_URL
         owner._dian115_email = str(value("dian115_email", "") or "").strip()
         owner._dian115_password = str(value("dian115_password", "") or "").strip()
         owner._dian115_auto_unlock = bool(value("dian115_auto_unlock", False))
@@ -231,6 +234,9 @@ class Dian115SourceDefinition(SearchSourceDefinition):
         return Dian115Client(
             email=email,
             password=password,
+            base_url=str(
+                cls.config_value(config, "dian115_base_url", "") or ""
+            ).strip() or Dian115Client.BASE_URL,
             proxy=ctx.get("proxy"),
             request_interval=float(cls.config_value(config, "dian115_request_interval", 1.0) or 1.0),
             unlocks_per_minute=int(cls.config_value(config, "dian115_unlocks_per_minute", 6) or 6),
